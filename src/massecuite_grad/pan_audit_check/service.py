@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import json
 import math
+import threading
 from typing import Iterable, Mapping
 
 from massecuite_grad.brix_mask_align.service import BrixMaskAligner
@@ -10,6 +11,12 @@ from massecuite_grad.crystal_merge_core.service import CrystalMergeEngine
 from massecuite_grad.falsegrain_gate.service import FalseGrainGate
 from massecuite_grad.pan_lot_intake.contracts import IntakeWindowPolicy, PanReading
 from massecuite_grad.pan_lot_intake.service import PanLotIngestor
+from massecuite_grad.shadow_canary_rollout.contracts import (
+    ShadowCanaryConfig,
+    ShadowTrialReport,
+    TakeoverGuardConfig,
+)
+from massecuite_grad.shadow_canary_rollout.service import ShadowCanaryCoordinator
 from massecuite_grad.sugar_rule_wal.contracts import AuditEntry
 from massecuite_grad.sugar_rule_wal.service import SugarRuleLedger, compute_batch_digest
 from massecuite_grad.syrup_grad_sched.contracts import SeedingWeightState
@@ -23,20 +30,66 @@ class PanCalibrationWorkbench:
 
     def __init__(self, ledger: SugarRuleLedger | None = None) -> None:
         self.ledger = ledger or SugarRuleLedger(":memory:")
+        self._lock = threading.RLock()
         self.ingestor = PanLotIngestor()
         self.aligner = BrixMaskAligner()
         self.merger = CrystalMergeEngine()
         self.scheduler = SyrupGradScheduler()
         self.gate = FalseGrainGate(self.merger)
+        self.shadow = ShadowCanaryCoordinator(
+            self.ledger, ingestor=self.ingestor, aligner=self.aligner,
+            merger=self.merger, scheduler=self.scheduler, gate=self.gate,
+        )
 
     def close(self) -> None:
         self.ledger.close()
+
+    def register_shadow_candidate(
+        self,
+        rule_version: str,
+        *,
+        rule_kwargs: Mapping[str, object] | None = None,
+        config: ShadowCanaryConfig | None = None,
+        guard: TakeoverGuardConfig | None = None,
+    ):
+        """Register a new rule for side-by-side trial without changing the official prompt."""
+        with self._lock:
+            return self.shadow.register_candidate(
+                rule_version, rule_kwargs=rule_kwargs, config=config, guard=guard,
+            )
+
+    def list_shadow_statuses(self):
+        with self._lock:
+            return self.shadow.list_candidate_statuses()
+
+    def get_shadow_status(self, rule_version: str):
+        with self._lock:
+            return self.shadow.get_candidate_status(rule_version)
+
+    def abort_shadow_candidate(self, rule_version: str, reason: str = "operator_abort") -> None:
+        with self._lock:
+            self.shadow.abort_candidate(rule_version, reason=reason)
 
     def submit_pan_batch(
         self, *, batch_id: str, raw_records: Iterable[PanReading | Mapping[str, object]],
         window_start_ms: int, window_end_ms: int, batch_size: int = 8,
         expected_revision: int | None = None, idempotency_key: str | None = None,
         rule_version: str | None = None, late_grace_ms: int = 5000, pad_to_full: bool = True,
+        run_shadow: bool = True,
+    ) -> BatchProcessOutcome:
+        with self._lock:
+            return self._submit_pan_batch_locked(
+                batch_id=batch_id, raw_records=raw_records, window_start_ms=window_start_ms,
+                window_end_ms=window_end_ms, batch_size=batch_size, expected_revision=expected_revision,
+                idempotency_key=idempotency_key, rule_version=rule_version,
+                late_grace_ms=late_grace_ms, pad_to_full=pad_to_full, run_shadow=run_shadow,
+            )
+
+    def _submit_pan_batch_locked(
+        self, *, batch_id: str, raw_records: Iterable[PanReading | Mapping[str, object]],
+        window_start_ms: int, window_end_ms: int, batch_size: int,
+        expected_revision: int | None, idempotency_key: str | None,
+        rule_version: str | None, late_grace_ms: int, pad_to_full: bool, run_shadow: bool,
     ) -> BatchProcessOutcome:
         state = self.ledger.get_active_state()
         active_rule = state.active_rule
@@ -148,17 +201,47 @@ class PanCalibrationWorkbench:
                 summary_json=json.dumps(summary_payload, sort_keys=True),
             ))
 
+        shadow_reports: tuple[ShadowTrialReport, ...] = ()
+        if run_shadow and not commit_receipt.deduplicated and self.ledger.list_shadow_candidates():
+            shadow_reports = self.shadow.process_batch(
+                batch_id=batch_id, accepted=intake.accepted, slices=slices,
+                window_end_ms=window_end_ms, batch_size=batch_size, pad_to_full=pad_to_full,
+                retracted_pans=state.retracted_pans,
+                baseline_weights=next_micro_state.weights, baseline_bias=next_micro_state.bias,
+                baseline_step_index=next_micro_state.step_index, baseline_rule=active_rule,
+                baseline_ridge_parity=max_parity_diff,
+            )
+
         return BatchProcessOutcome(
             batch_id=batch_id, rule_version=commit_receipt.rule_version, revision=commit_receipt.revision,
             checkpoint_id=commit_receipt.checkpoint_id, deduplicated=commit_receipt.deduplicated,
             step_applied=micro_receipt.applied, post_weights=next_micro_state.weights,
             post_bias=next_micro_state.bias, reconciliation=reconcile,
-            extra_metrics={"lr_used": micro_receipt.lr_used, "raw_grad_norm": micro_receipt.raw_grad_norm, "slice_count": len(slices)},
+            extra_metrics={
+                "lr_used": micro_receipt.lr_used, "raw_grad_norm": micro_receipt.raw_grad_norm,
+                "slice_count": len(slices),
+                "shadow_candidates": len(shadow_reports),
+                "shadow_promoted": [r.trial.candidate_rule_version for r in shadow_reports if r.promoted],
+                "shadow_guard_rollbacks": [
+                    r.guard_rollback.restored_version for r in shadow_reports if r.guard_rollback is not None
+                ],
+            },
+            shadow_reports=shadow_reports,
         )
 
     def rollback_policy(
         self, *, target_version: str, expected_revision: int | None = None,
         retract_pans: Iterable[str] = (), reason: str = "operator_rollback",
+    ) -> RollbackAuditOutcome:
+        with self._lock:
+            return self._rollback_policy_locked(
+                target_version=target_version, expected_revision=expected_revision,
+                retract_pans=retract_pans, reason=reason,
+            )
+
+    def _rollback_policy_locked(
+        self, *, target_version: str, expected_revision: int | None,
+        retract_pans: Iterable[str], reason: str,
     ) -> RollbackAuditOutcome:
         pre_state = self.ledger.get_active_state()
         outcome = self.ledger.rollback_to_version(

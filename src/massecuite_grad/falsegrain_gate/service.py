@@ -141,7 +141,9 @@ class FalseGrainGate:
         ledger_state: LedgerState,
     ) -> None:
         active = ledger_state.active_rule
-        if active.status != "active" or rule_version != active.rule_version:
+        # A promoted shadow rule runs in ``guarding`` status during its guard window;
+        # it is still the official prompt and must keep accepting formal batches.
+        if active.status not in {"active", "guarding"} or rule_version != active.rule_version:
             raise FrozenVersionError(
                 f"Commit blocked: rule_version={rule_version} is stale or frozen (active={active.rule_version})"
             )

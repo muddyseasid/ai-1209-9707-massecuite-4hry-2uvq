@@ -9,6 +9,7 @@ from massecuite_grad.cli import (
     run_bench_command,
     run_demo_command,
     run_fault_replay_command,
+    run_shadow_demo_command,
 )
 from massecuite_grad.http_api import PanHttpRouter, make_http_server
 from massecuite_grad.pan_audit_check import PanCalibrationWorkbench
@@ -80,6 +81,63 @@ class TestCliAndHttp(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertIn("error", payload)
 
+    def test_http_shadow_lifecycle_registers_trials_and_promotes(self) -> None:
+        reg_body = json.dumps({
+            "rule_version": "pan-http-shadow",
+            "base_lr": 0.085,
+            "config": {
+                "min_observation_batches": 3, "weight_takeover_tol": 0.5,
+                "bias_takeover_tol": 0.5, "stable_run_batches": 1,
+                "stable_run_tol_ratio": 1.0,
+            },
+            "guard": {"guard_batches": 2, "weight_guard_tol": 0.5, "bias_guard_tol": 0.5},
+        }).encode("utf-8")
+        reg_code, reg_resp = self.router.dispatch("POST", "/api/v1/pan/shadow/candidates", reg_body)
+        self.assertEqual(reg_code, 200)
+        self.assertEqual(reg_resp["candidate"]["state"], "shadow")
+
+        # Official prompt untouched by registration.
+        state_code, state_before = self.router.dispatch("GET", "/api/v1/pan/state")
+        self.assertEqual(state_code, 200)
+        self.assertEqual(state_before["active_rule"]["rule_version"], "pan-seed-v1")
+
+        invalid_code, invalid_resp = self.router.dispatch(
+            "POST", "/api/v1/pan/shadow/candidates", b'{"rule_version": ""}'
+        )
+        self.assertEqual(invalid_code, 422)
+        self.assertIn("rule_version", invalid_resp["error"])
+
+        last = None
+        for i in range(6):
+            lot = self.verifier.generate_synthetic_lot(item_count=20, seed=2200 + i)
+            body = json.dumps({"batch_id": f"SH-{i}", "records": [asdict(r) for r in lot]}).encode("utf-8")
+            code, resp = self.router.dispatch("POST", "/api/v1/pan/batches", body)
+            self.assertEqual(code, 200)
+            if resp["shadow_reports"]:
+                last = resp["shadow_reports"][0]
+        self.assertIsNotNone(last)
+
+        cand_code, cand_resp = self.router.dispatch("GET", "/api/v1/pan/shadow/candidates")
+        self.assertEqual(cand_code, 200)
+        self.assertEqual(cand_resp["count"], 1)
+        self.assertIn(cand_resp["candidates"][0]["state"], {"promoted", "guarding"})
+
+        trial_code, trial_resp = self.router.dispatch(
+            "GET", "/api/v1/pan/shadow/trials?rule_version=pan-http-shadow&limit=2"
+        )
+        self.assertEqual(trial_code, 200)
+        self.assertEqual(trial_resp["count"], 2)
+        self.assertIn("max_abs_weight_diff", trial_resp["trials"][0])
+
+    def test_http_shadow_abort(self) -> None:
+        reg = json.dumps({"rule_version": "pan-http-abort"}).encode("utf-8")
+        code, _ = self.router.dispatch("POST", "/api/v1/pan/shadow/candidates", reg)
+        self.assertEqual(code, 200)
+        abort = json.dumps({"rule_version": "pan-http-abort", "reason": "test"}).encode("utf-8")
+        abort_code, abort_resp = self.router.dispatch("POST", "/api/v1/pan/shadow/abort", abort)
+        self.assertEqual(abort_code, 200)
+        self.assertEqual(abort_resp["candidate"]["state"], "aborted")
+
     def test_http_ephemeral_port_smoke(self) -> None:
         server, workbench = make_http_server("127.0.0.1", 0, db_path=":memory:")
         port = server.server_address[1]
@@ -112,6 +170,11 @@ class TestCliAndHttp(unittest.TestCase):
         replay = run_fault_replay_command()
         self.assertEqual(replay["mode"], "fault-replay")
         self.assertTrue(replay["passed"])
+
+        shadow = run_shadow_demo_command()
+        self.assertEqual(shadow["mode"], "shadow-demo")
+        self.assertEqual(shadow["official_rule_after"], "pan-canary-demo")
+        self.assertTrue(any(t["promoted"] for t in shadow["trials"]))
 
 
 if __name__ == "__main__":

@@ -78,6 +78,25 @@ class SugarRuleLedger:
                 max_parity_diff REAL NOT NULL, quarantined_pans_json TEXT NOT NULL,
                 retracted_pans_json TEXT NOT NULL, summary_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS shadow_candidates (
+                rule_version TEXT PRIMARY KEY, status TEXT NOT NULL,
+                config_json TEXT NOT NULL, guard_json TEXT NOT NULL,
+                observed_batches INTEGER NOT NULL, eligible INTEGER NOT NULL,
+                last_decision TEXT NOT NULL, last_reasons_json TEXT NOT NULL,
+                promoted_at_rev INTEGER, guard_remaining INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS shadow_trial_runs (
+                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule_version TEXT NOT NULL, batch_id TEXT NOT NULL, sample_ts_ms INTEGER NOT NULL,
+                baseline_version TEXT NOT NULL, baseline_weights_json TEXT NOT NULL,
+                candidate_weights_json TEXT NOT NULL, baseline_bias REAL NOT NULL, candidate_bias REAL NOT NULL,
+                baseline_step INTEGER NOT NULL, candidate_step INTEGER NOT NULL,
+                max_abs_weight_diff REAL NOT NULL, bias_diff REAL NOT NULL, l2_weight_diff REAL NOT NULL,
+                diff_direction_json TEXT NOT NULL, oscillation INTEGER NOT NULL,
+                ridge_max_diff REAL NOT NULL, active_count INTEGER NOT NULL,
+                pan_ids_json TEXT NOT NULL, elapsed_ms REAL NOT NULL,
+                UNIQUE(rule_version, batch_id)
+            );
             CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """
         )
@@ -348,3 +367,189 @@ class SugarRuleLedger:
             )
             for r in rows
         )
+
+    def register_shadow_rule(
+        self, rule_version: str, *, reference_temp_c: float = 68.0, brix_temp_coeff: float = 0.072,
+        ridge_lambda: str = "0.02", base_lr: float = 0.08, max_grad_norm: float = 4.0,
+        falsegrain_z_limit: float = 3.5, tail_soft_z: float = 2.1,
+    ) -> RuleProfile:
+        """Insert a rule profile in ``shadow`` status without touching the active version."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._conn.execute("SELECT 1 FROM rule_versions WHERE rule_version = ?", (rule_version,)).fetchone():
+                raise ValueError(f"Rule version already exists: {rule_version}")
+            max_seq = int(self._conn.execute("SELECT COALESCE(MAX(created_seq), 0) AS m FROM rule_versions").fetchone()["m"])
+            self._conn.execute(
+                "INSERT INTO rule_versions VALUES (?, 0, ?, ?, 1e-6, ?, ?, 0.05, ?, ?, ?, 'shadow', ?)",
+                (rule_version, reference_temp_c, brix_temp_coeff, ridge_lambda, base_lr,
+                 max_grad_norm, falsegrain_z_limit, tail_soft_z, max_seq + 1),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return self.get_rule_profile(rule_version)
+
+    def upsert_shadow_candidate(
+        self, rule_version: str, *, config_json: str, guard_json: str,
+    ) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute("SELECT status FROM rule_versions WHERE rule_version = ?", (rule_version,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown shadow rule_version: {rule_version}")
+            if str(row["status"]) not in {"shadow", "guarding"}:
+                raise FrozenVersionError(f"Rule {rule_version} is not in shadow/guarding state: {row['status']}")
+            self._conn.execute(
+                "INSERT INTO shadow_candidates VALUES (?, 'shadow', ?, ?, 0, 0, 'pending', '[]', NULL, ?) "
+                "ON CONFLICT(rule_version) DO NOTHING",
+                (rule_version, config_json, guard_json, json.loads(guard_json).get("guard_batches", 4)),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_shadow_candidates(self) -> tuple[str, ...]:
+        rows = self._conn.execute(
+            "SELECT rule_version FROM shadow_candidates ORDER BY rule_version ASC"
+        ).fetchall()
+        return tuple(str(r["rule_version"]) for r in rows)
+
+    def get_shadow_candidate_row(self, rule_version: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM shadow_candidates WHERE rule_version = ?", (rule_version,)
+        ).fetchone()
+
+    def record_shadow_trial(
+        self, *, rule_version: str, batch_id: str, sample_ts_ms: int, baseline_version: str,
+        baseline_weights: Sequence[float], candidate_weights: Sequence[float], baseline_bias: float,
+        candidate_bias: float, baseline_step: int, candidate_step: int, max_abs_weight_diff: float,
+        bias_diff: float, l2_weight_diff: float, diff_direction: Sequence[int], oscillation: bool,
+        ridge_max_diff: float, active_count: int, pan_ids: Iterable[str], elapsed_ms: float,
+    ) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO shadow_trial_runs (rule_version, batch_id, sample_ts_ms, baseline_version, "
+                "baseline_weights_json, candidate_weights_json, baseline_bias, candidate_bias, baseline_step, "
+                "candidate_step, max_abs_weight_diff, bias_diff, l2_weight_diff, diff_direction_json, oscillation, "
+                "ridge_max_diff, active_count, pan_ids_json, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rule_version, batch_id, int(sample_ts_ms), baseline_version,
+                    json.dumps([float(w) for w in baseline_weights]),
+                    json.dumps([float(w) for w in candidate_weights]),
+                    float(baseline_bias), float(candidate_bias), int(baseline_step), int(candidate_step),
+                    float(max_abs_weight_diff), float(bias_diff), float(l2_weight_diff),
+                    json.dumps([int(d) for d in diff_direction]), 1 if oscillation else 0,
+                    float(ridge_max_diff), int(active_count), json.dumps(sorted(set(pan_ids))), float(elapsed_ms),
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_shadow_trials(self, rule_version: str, limit: int | None = None) -> tuple[sqlite3.Row, ...]:
+        if limit is None:
+            rows = self._conn.execute(
+                "SELECT * FROM shadow_trial_runs WHERE rule_version = ? ORDER BY seq_id ASC", (rule_version,)
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM shadow_trial_runs WHERE rule_version = ? ORDER BY seq_id DESC LIMIT ?",
+                (rule_version, int(limit)),
+            ).fetchall()
+        return tuple(rows)
+
+    def update_shadow_candidate(
+        self, rule_version: str, *, status: str, observed_batches: int, eligible: bool,
+        decision: str, reasons: Sequence[str], promoted_at_rev: int | None, guard_remaining: int,
+    ) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "UPDATE shadow_candidates SET status = ?, observed_batches = ?, eligible = ?, last_decision = ?, "
+                "last_reasons_json = ?, promoted_at_rev = ?, guard_remaining = ? WHERE rule_version = ?",
+                (status, int(observed_batches), 1 if eligible else 0, decision,
+                 json.dumps(list(reasons)), promoted_at_rev, int(guard_remaining), rule_version),
+            )
+            if status in {"shadow", "guarding"}:
+                self._conn.execute(
+                    "UPDATE rule_versions SET status = ? WHERE rule_version = ?", (status, rule_version)
+                )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def promote_shadow_rule(self, rule_version: str) -> tuple[str, int]:
+        """Atomically make a shadow candidate the active rule; the previous rule stays restorable."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cand = self._conn.execute(
+                "SELECT status FROM shadow_candidates WHERE rule_version = ?", (rule_version,)
+            ).fetchone()
+            if cand is None:
+                raise KeyError(f"Unknown shadow candidate: {rule_version}")
+            if str(cand["status"]) != "shadow":
+                raise FrozenVersionError(f"Shadow candidate {rule_version} not promotable (status={cand['status']})")
+            cur_rev = int(self._conn.execute(
+                "SELECT value FROM ledger_meta WHERE key = 'active_revision'"
+            ).fetchone()["value"])
+            prev_ver = str(self._conn.execute(
+                "SELECT value FROM ledger_meta WHERE key = 'active_version'"
+            ).fetchone()["value"])
+            new_rev = cur_rev + 1
+            self._conn.execute("UPDATE rule_versions SET status = 'superseded' WHERE status = 'active'")
+            self._conn.execute(
+                "UPDATE rule_versions SET status = 'guarding' WHERE rule_version = ?", (rule_version,)
+            )
+            prev = self._conn.execute(
+                "SELECT * FROM pan_checkpoints WHERE status = 'active' ORDER BY checkpoint_id DESC LIMIT 1"
+            ).fetchone()
+            self._conn.execute(
+                "INSERT INTO pan_checkpoints (rule_version, revision, step_index, weights_json, bias, "
+                "total_active_weight, status, source_batch_id) VALUES (?, ?, ?, ?, ?, ?, 'active', 'SHADOW_PROMOTE')",
+                (rule_version, new_rev, int(prev["step_index"]), prev["weights_json"],
+                 float(prev["bias"]), float(prev["total_active_weight"])),
+            )
+            self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_version', ?)", (rule_version,))
+            self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_revision', ?)", (str(new_rev),))
+            self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('guard_rollback_target', ?)", (prev_ver,))
+            self._conn.execute("COMMIT")
+            return prev_ver, new_rev
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def get_guard_rollback_target(self) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM ledger_meta WHERE key = 'guard_rollback_target'"
+        ).fetchone()
+        return None if row is None else str(row["value"])
+
+    def clear_guard_rollback_target(self) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("DELETE FROM ledger_meta WHERE key = 'guard_rollback_target'")
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def mark_guard_passed(self, rule_version: str) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "UPDATE shadow_candidates SET status = 'promoted', guard_remaining = 0 WHERE rule_version = ?",
+                (rule_version,),
+            )
+            self._conn.execute(
+                "UPDATE rule_versions SET status = 'active' WHERE rule_version = ?", (rule_version,)
+            )
+            self._conn.execute("DELETE FROM ledger_meta WHERE key = 'guard_rollback_target'")
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise

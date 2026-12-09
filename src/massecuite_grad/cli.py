@@ -9,6 +9,7 @@ from typing import Sequence
 from massecuite_grad.brix_replay_bench.service import BrixReplayVerifier
 from massecuite_grad.http_api import make_http_server
 from massecuite_grad.pan_audit_check.service import PanCalibrationWorkbench
+from massecuite_grad.shadow_canary_rollout import ShadowCanaryConfig, TakeoverGuardConfig
 from massecuite_grad.sugar_rule_wal.service import SugarRuleLedger
 
 
@@ -56,6 +57,53 @@ def run_fault_replay_command() -> dict[str, object]:
     return {"mode": "fault-replay", **asdict(summary)}
 
 
+def run_shadow_demo_command() -> dict[str, object]:
+    """Demonstrate side-by-side shadow trial, automatic takeover, and the guard window."""
+    verifier = BrixReplayVerifier()
+    ledger = SugarRuleLedger(":memory:")
+    wb = PanCalibrationWorkbench(ledger)
+    base_ts = 1_700_000_000_000
+    try:
+        wb.register_shadow_candidate(
+            "pan-canary-demo", rule_kwargs={"base_lr": 0.085},
+            config=ShadowCanaryConfig(
+                rule_version="pan-canary-demo", min_observation_batches=4,
+                weight_takeover_tol=0.5, bias_takeover_tol=0.5,
+                stable_run_batches=2, stable_run_tol_ratio=0.95,
+            ),
+            guard=TakeoverGuardConfig(guard_batches=2, weight_guard_tol=0.5, bias_guard_tol=0.5),
+        )
+        trials: list[dict[str, object]] = []
+        for i in range(7):
+            lot = verifier.generate_synthetic_lot(item_count=24, seed=1100 + i)
+            outcome = wb.submit_pan_batch(
+                batch_id=f"SHADOW-{i}", raw_records=lot,
+                window_start_ms=base_ts, window_end_ms=base_ts + 4000, batch_size=8,
+            )
+            for report in outcome.shadow_reports:
+                trials.append({
+                    "batch_id": report.trial.batch_id,
+                    "decision": report.decision,
+                    "candidate_status": report.candidate_status,
+                    "max_abs_weight_diff": round(report.trial.max_abs_weight_diff, 6),
+                    "bias_diff": round(report.trial.bias_diff, 6),
+                    "oscillation": report.trial.oscillation,
+                    "promoted": report.promoted,
+                    "guard_rollback": None if report.guard_rollback is None
+                    else asdict(report.guard_rollback),
+                })
+        final = ledger.get_active_state()
+        return {
+            "mode": "shadow-demo",
+            "official_rule_before": "pan-seed-v1",
+            "official_rule_after": final.active_rule.rule_version,
+            "active_revision": final.active_rule.revision,
+            "trials": trials,
+        }
+    finally:
+        wb.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="massecuite-grad",
@@ -70,6 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=50)
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Run fault injection & parity replay")
+
+    sub.add_parser(
+        "shadow-demo",
+        help="Run side-by-side shadow rule trial, automatic takeover, and guard rollback demo",
+    )
 
     serve_p = sub.add_parser("serve", help="Start HTTP diagnostic & calibration server")
     serve_p.add_argument("--host", default="0.0.0.0")
@@ -92,6 +145,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_fault_replay_command()
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result["passed"] else 1
+    if args.command == "shadow-demo":
+        print(json.dumps(run_shadow_demo_command(), indent=2, ensure_ascii=False))
+        return 0
     if args.command == "serve":
         server, workbench = make_http_server(host=args.host, port=args.port, db_path=args.db_path)
         try:

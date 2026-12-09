@@ -6,20 +6,24 @@
 
 1. 无论原始样本按逐条、微批、整批、乱序还是按罐分片提交，起晶控制正规方程与梯度更新结果保持严格等价；
 2. 补齐槽位与失效传感器读数不对统计矩、正规方程矩阵及梯度累积产生任何泄漏；
-3. 规则版本升级、回滚或迟到罐撤回时，陈旧累积态能够被即时冻结隔离并恢复至可验证检查点。
+3. 规则版本升级、回滚或迟到罐撤回时，陈旧累积态能够被即时冻结隔离并恢复至可验证检查点；
+4. 新规程先影子试算再由系统自动决定接管时机，试算过程不得改动正式起晶提示，接管后超差须立即回滚。
 
 ## 2. 模块 DAG 分层
 
-系统由 8 个物理独立的子包组成严格有向无环图，仅通过各子包的 `__init__.py`、`contracts.py` 与 `service.py` 公开门面协作：
+系统由 9 个物理独立的子包组成严格有向无环图，仅通过各子包的 `__init__.py`、`contracts.py` 与 `service.py` 公开门面协作：
 
 1. `pan_lot_intake` 与 `sugar_rule_wal` 作为底层数据接入与持久化账本层，互不依赖；
 2. `brix_mask_align` 读取接入微批与激活规则配置，完成温度补偿锤度校正、坏值隔离、锚点平移缩放及零掩码；
 3. `crystal_merge_core` 将对齐特征转为精确有理数（`Fraction`）与高精度 `Decimal` 交叉统计量，构建可交换结合的加权最小二乘正规方程分片并求解岭回归闭式解；
 4. `syrup_grad_sched` 基于分片正规方程统计量执行未归一化梯度聚合、全局单次权重归一化、L2 范数裁剪与版本化学习率调度；
 5. `falsegrain_gate` 根据残差分布区分伪晶异常罐（直接隔离）与正常高过饱和度长尾罐（软降权），校验规则修订号与迟到罐撤回名单；
-6. `pan_audit_check` 串联全流程并生成归约前后权重差异对账表；
-7. `brix_replay_bench` 提供五态切批等价检验与 `tracemalloc` 线性复杂度基准评估。
+6. `pan_audit_check` 串联全流程并生成归约前后权重差异对账表，工作台以 `RLock` 串行化多罐交错提交；
+7. `brix_replay_bench` 提供五态切批等价检验与 `tracemalloc` 线性复杂度基准评估；
+8. `shadow_canary_rollout` 复用 2–5 层同构管线执行影子规程隔离试算、自动接管决策（观测门限、稳定性收紧带、方向振荡、投种截止时间）与守护窗口超差回滚，仅依赖底层账本的影子表而不触碰正式检查点。
 
 ## 3. 版本传播与持久化隔离
 
-`sugar_rule_wal` 使用 SQLite WAL 模式及 `BEGIN IMMEDIATE` 事务维护 `rule_versions`、`pan_checkpoints`、`batch_commits`、`pan_retractions` 与 `audit_trails` 五张表。每次提交核验 `expected_revision` 与幂等摘要，若遇版本回滚或迟到罐撤回，账本先将受影响提交与检查点置为 `frozen`，再基于未被隔离的保留分片重建一致起晶权重。
+`sugar_rule_wal` 使用 SQLite WAL 模式及 `BEGIN IMMEDIATE` 事务维护 `rule_versions`、`pan_checkpoints`、`batch_commits`、`pan_retractions` 与 `audit_trails` 五张正式表，以及 `shadow_candidates`、`shadow_trial_runs` 两张影子表。每次正式提交核验 `expected_revision` 与幂等摘要，若遇版本回滚或迟到罐撤回，账本先将受影响提交与检查点置为 `frozen`，再基于未被隔离的保留分片重建一致起晶权重。
+
+影子候选在 `rule_versions` 中以 `shadow`/`guarding`/`aborted`/`promoted` 状态独立存在：试算批次只追加 `shadow_trial_runs`，不写 `pan_checkpoints`、不推进 `active_revision`；协调器内存中的影子权重态在进程重启后从最近一条试算历史惰性重水合。接管通过单事务把候选切换为 `active_version` 并记录 `guard_rollback_target`，守护窗口内任一批超差即调用既有 `rollback_to_version` 路径原子恢复旧版，保证「切换后提示超差立即回滚」。

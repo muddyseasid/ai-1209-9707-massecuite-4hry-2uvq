@@ -7,10 +7,15 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from massecuite_grad.pan_audit_check.service import PanCalibrationWorkbench
 from massecuite_grad.pan_lot_intake.contracts import PanIntakeError
+from massecuite_grad.shadow_canary_rollout.contracts import (
+    ShadowCandidateError,
+    ShadowCanaryConfig,
+    TakeoverGuardConfig,
+)
 from massecuite_grad.sugar_rule_wal.contracts import (
     FrozenVersionError,
     IdempotencyMismatchError,
@@ -25,6 +30,10 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/pan/batches", "summary": "Submit vacuum pan micro-batch readings"},
     {"method": "POST", "path": "/api/v1/pan/policies/rollback", "summary": "Rollback rule version and isolate retracted pans"},
     {"method": "GET", "path": "/api/v1/pan/audit", "summary": "Recent pre/post reduction reconciliation trail"},
+    {"method": "POST", "path": "/api/v1/pan/shadow/candidates", "summary": "Register a new rule for side-by-side shadow trial without touching the official prompt"},
+    {"method": "GET", "path": "/api/v1/pan/shadow/candidates", "summary": "List shadow candidate statuses and takeover decisions"},
+    {"method": "GET", "path": "/api/v1/pan/shadow/trials", "summary": "Side-by-side per-batch trial comparison between official and shadow rules"},
+    {"method": "POST", "path": "/api/v1/pan/shadow/abort", "summary": "Abort a shadow candidate before or during its guard window"},
 )
 
 
@@ -89,7 +98,38 @@ class PanHttpRouter:
                 ],
             }
 
-        if verb == "POST" and path in {"/api/v1/pan/batches", "/api/v1/pan/policies/rollback"}:
+        if verb == "GET" and path == "/api/v1/pan/shadow/candidates":
+            statuses = self.workbench.list_shadow_statuses()
+            return HTTPStatus.OK.value, {
+                "count": len(statuses),
+                "candidates": [_serialize_candidate_status(s) for s in statuses],
+            }
+
+        if verb == "GET" and path == "/api/v1/pan/shadow/trials":
+            query = parse_qs(urlparse(raw_path).query)
+            rule_version = (query.get("rule_version") or [""])[0].strip()
+            limit_raw = (query.get("limit") or [""])[0].strip()
+            limit = int(limit_raw) if limit_raw else None
+            if not rule_version:
+                statuses = self.workbench.list_shadow_statuses()
+                if not statuses:
+                    return HTTPStatus.OK.value, {"rule_version": None, "count": 0, "trials": []}
+                rule_version = statuses[0].rule_version
+            status = self.workbench.get_shadow_status(rule_version)
+            history = status.history if limit is None else status.history[-limit:]
+            return HTTPStatus.OK.value, {
+                "rule_version": rule_version,
+                "count": len(history),
+                "candidate_status": status.state,
+                "trials": [asdict(t) for t in history],
+            }
+
+        if verb == "POST" and path in {
+            "/api/v1/pan/batches",
+            "/api/v1/pan/policies/rollback",
+            "/api/v1/pan/shadow/candidates",
+            "/api/v1/pan/shadow/abort",
+        }:
             try:
                 payload = json.loads(body_bytes.decode("utf-8") if body_bytes else "{}")
                 if not isinstance(payload, dict):
@@ -100,10 +140,14 @@ class PanHttpRouter:
             try:
                 if path == "/api/v1/pan/batches":
                     return self._handle_submit_batch(payload)
-                return self._handle_rollback(payload)
+                if path == "/api/v1/pan/policies/rollback":
+                    return self._handle_rollback(payload)
+                if path == "/api/v1/pan/shadow/candidates":
+                    return self._handle_register_shadow(payload)
+                return self._handle_abort_shadow(payload)
             except (WalRevisionConflictError, FrozenVersionError, IdempotencyMismatchError) as exc:
                 return HTTPStatus.CONFLICT.value, {"error": str(exc)}
-            except (PanIntakeError, ValueError, TypeError) as exc:
+            except (PanIntakeError, ShadowCandidateError, ValueError, TypeError) as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY.value, {"error": str(exc)}
             except KeyError as exc:
                 return HTTPStatus.NOT_FOUND.value, {"error": str(exc)}
@@ -147,7 +191,51 @@ class PanHttpRouter:
             "post_weights": list(outcome.post_weights),
             "post_bias": outcome.post_bias,
             "reconciliation": asdict(outcome.reconciliation),
+            "shadow_reports": [_serialize_shadow_report(r) for r in outcome.shadow_reports],
+            "shadow_summary": {
+                "candidates": outcome.extra_metrics.get("shadow_candidates", 0),
+                "promoted": list(outcome.extra_metrics.get("shadow_promoted", [])),
+                "guard_rollbacks": list(outcome.extra_metrics.get("shadow_guard_rollbacks", [])),
+            },
         }
+
+    def _handle_register_shadow(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        rule_version = str(payload.get("rule_version", "")).strip()
+        if not rule_version:
+            raise ShadowCandidateError("rule_version is required")
+        rule_fields = (
+            "reference_temp_c", "brix_temp_coeff", "ridge_lambda", "base_lr",
+            "max_grad_norm", "falsegrain_z_limit", "tail_soft_z",
+        )
+        rule_kwargs = {k: payload[k] for k in rule_fields if k in payload}
+
+        config_payload = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+        config = ShadowCanaryConfig(rule_version=rule_version, **{
+            k: v for k, v in config_payload.items()
+            if k in ShadowCanaryConfig.__dataclass_fields__ and k != "rule_version"
+        })
+        guard_payload = payload.get("guard") if isinstance(payload.get("guard"), dict) else {}
+        guard = TakeoverGuardConfig(**{
+            k: v for k, v in guard_payload.items() if k in TakeoverGuardConfig.__dataclass_fields__
+        })
+        profile = self.workbench.register_shadow_candidate(
+            rule_version, rule_kwargs=rule_kwargs, config=config, guard=guard,
+        )
+        status = self.workbench.get_shadow_status(rule_version)
+        return HTTPStatus.OK.value, {
+            "registered": True,
+            "rule": asdict(profile),
+            "candidate": _serialize_candidate_status(status),
+        }
+
+    def _handle_abort_shadow(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        rule_version = str(payload.get("rule_version", "")).strip()
+        if not rule_version:
+            raise ShadowCandidateError("rule_version is required")
+        reason = str(payload.get("reason", "http_abort"))
+        self.workbench.abort_shadow_candidate(rule_version, reason=reason)
+        status = self.workbench.get_shadow_status(rule_version)
+        return HTTPStatus.OK.value, {"aborted": True, "candidate": _serialize_candidate_status(status)}
 
     def _handle_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         target_version = str(payload.get("target_version", "")).strip()
@@ -173,6 +261,36 @@ class PanHttpRouter:
             "frozen_batches": list(outcome.frozen_batches),
             "retracted_pans": list(outcome.retracted_pans),
         }
+
+
+def _serialize_candidate_status(status: Any) -> dict[str, Any]:
+    return {
+        "rule_version": status.rule_version,
+        "state": status.state,
+        "observed_batches": status.observed_batches,
+        "eligible": status.eligible,
+        "last_decision": status.last_decision,
+        "last_reasons": list(status.last_reasons),
+        "promoted_at_revision": status.promoted_at_revision,
+        "guard_remaining": status.guard_remaining,
+        "config": asdict(status.config),
+        "guard": asdict(status.guard),
+        "last_trial": None if status.last_trial is None else asdict(status.last_trial),
+        "trial_count": len(status.history),
+    }
+
+
+def _serialize_shadow_report(report: Any) -> dict[str, Any]:
+    return {
+        "trial": asdict(report.trial),
+        "observed_batches": report.observed_batches,
+        "eligible": report.eligible,
+        "decision": report.decision,
+        "reasons": list(report.reasons),
+        "candidate_status": report.candidate_status,
+        "promoted": report.promoted,
+        "guard_rollback": None if report.guard_rollback is None else asdict(report.guard_rollback),
+    }
 
 
 def make_http_server(

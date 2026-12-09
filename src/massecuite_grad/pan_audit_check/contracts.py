@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from massecuite_grad.shadow_canary_rollout.contracts import ShadowTrialReport
+
 
 @dataclass(frozen=True, slots=True)
 class ReconciliationReport:
@@ -36,7 +38,8 @@ class BatchProcessOutcome:
     post_weights: tuple[float, ...]
     post_bias: float
     reconciliation: ReconciliationReport
-    extra_metrics: dict[str, float | int | str] = field(default_factory=dict)
+    extra_metrics: dict[str, float | int | str | list] = field(default_factory=dict)
+    shadow_reports: tuple[ShadowTrialReport, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True, slots=True)

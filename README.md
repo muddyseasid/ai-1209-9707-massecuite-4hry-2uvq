@@ -12,11 +12,16 @@
 - `src/massecuite_grad/syrup_grad_sched/` — 起晶控制权重梯度累积、L2 范数裁剪与版本化步长调度
 - `src/massecuite_grad/falsegrain_gate/` — 伪晶异常罐隔离、迟到罐撤回阻断与跨批对拍门控
 - `src/massecuite_grad/sugar_rule_wal/` — SQLite WAL 起晶规则版本账本、检查点快照、幂等提交与乐观锁回滚
-- `src/massecuite_grad/pan_audit_check/` — 归约前后权重对账汇总与全链路编排引擎
+- `src/massecuite_grad/pan_audit_check/` — 归约前后权重对账汇总与全链路编排引擎（`RLock` 串行化多罐交错提交）
 - `src/massecuite_grad/brix_replay_bench/` — 五态切批等价对拍器与 `tracemalloc` 线性吞吐基准
-- `src/massecuite_grad/cli.py` — 命令行入口（`demo` / `bench` / `fault-replay` / `serve`）
+- `src/massecuite_grad/shadow_canary_rollout/` — 新规程影子对照试算、自动接管门限（观测/稳定性/振荡/投种截止）与守护窗口超差即时回滚
+- `src/massecuite_grad/cli.py` — 命令行入口（`demo` / `bench` / `fault-replay` / `shadow-demo` / `serve`）
 - `src/massecuite_grad/http_api.py` — 标准库 `ThreadingHTTPServer` 诊断与控制 API
 - `tests/` — 分模块单元测试与 CLI/HTTP 冒烟测试
+
+## 影子试算与自动接管
+
+新规程启用不会立即改变正式起晶提示：先通过 `POST /api/v1/pan/shadow/candidates` 注册为影子候选，每批正式报样后系统用同构管线对候选规程做隔离试算（不写正式检查点、不推进修订号），并在 `shadow_trial_runs` 中留存两版权重/偏置的逐批对照。满足观测批数、超差门限、稳定性收紧带且无方向振荡后，系统自动原子接管；到达投种截止时间且硬门限通过时可提前接管。接管后的守护窗口内任一批超差，立即回滚到旧版并冻结候选。详见 [docs/SPEC.md](docs/SPEC.md) 2.1 节与 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 快速运行
 
@@ -25,6 +30,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m massecuite_grad.cli demo
 PYTHONPATH=src python3 -m massecuite_grad.cli bench --items 1500 --batch-size 50
 PYTHONPATH=src python3 -m massecuite_grad.cli fault-replay
+PYTHONPATH=src python3 -m massecuite_grad.cli shadow-demo
 PYTHONPATH=src python3 -m massecuite_grad.cli serve --host 0.0.0.0 --port 8000
 ```
 
